@@ -1,0 +1,16 @@
+node_modules
+dist
+dev-dist
+.vercel
+*.tsbuildinfo
+
+# editor extension runtime files (not part of the app)
+.github/modernize/
+
+# owner photos / videos (contain plates) — never commit or deploy
+*.mp4
+*.mov
+*.jpeg
+*.jpg
+WhatsApp*
+hhfh/
