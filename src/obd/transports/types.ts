@@ -10,6 +10,8 @@ export interface Transport {
   onData(cb: (chunk: string) => void): void;
   onDisconnect(cb: () => void): void;
   close(): Promise<void>;
+  /** how the link was set up (shown in the Terminal log) */
+  detail?: string;
 }
 
 export interface SavedAdapter {

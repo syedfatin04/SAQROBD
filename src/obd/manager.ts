@@ -190,12 +190,15 @@ class ObdManager {
     transport.onDisconnect(() => this.onTransportLost(elm));
     live.set({ status: 'initializing', statusText: 'Initialising adapter…', adapterName: transport.name, adapterKind: transport.kind, demo: transport.kind === 'demo' });
     this.log('info', `Connected to ${transport.name}`);
+    if (transport.detail) this.log('info', transport.detail);
     try {
       await elm.init(vs.protocol);
-      live.set({ elmVersion: elm.version, statusText: 'Contacting vehicle ECU…' });
+      live.set({ elmVersion: elm.version, statusText: `${elm.version} — contacting the truck…` });
       const ok = await elm.connectVehicle();
       if (!ok) {
-        live.set({ status: 'no-vehicle', statusText: 'Adapter connected — vehicle not responding (ignition off?)' });
+        const why = elm.lastVehicleReply ? ` [${elm.lastVehicleReply}]` : '';
+        this.log('err', `Vehicle did not answer 0100 on any protocol${why}`);
+        live.set({ status: 'no-vehicle', statusText: `Adapter OK — truck not answering. Key to ON / start engine${why}` });
         this.waitForIgnition(elm);
         return;
       }
@@ -246,7 +249,7 @@ class ObdManager {
       if (elm.closed || this.elm !== elm) return;
       const v = await elm.readVoltage();
       if (v !== null) useLive.getState().setValues({ 'd.batt': v });
-      if (await elm.connectVehicle().catch(() => false)) {
+      if (await elm.connectVehicle(true).catch(() => false)) {
         await this.afterVehicleConnected(elm);
         return;
       }

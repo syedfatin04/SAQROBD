@@ -126,9 +126,21 @@ export function createDemoTransport(vehicle: VehicleModelId): Transport {
     return [(sys << 6) | (v >> 8), v & 0xff];
   };
 
+  // QA only (localStorage 'demoClone' = '1'): behave like a cheap fake v1.5 chip —
+  // automatic protocol search fails, the response-count suffix gives '?', echo stays on, ATZ answers late
+  const clone = (() => { try { return localStorage.getItem('demoClone') === '1'; } catch { return false; } })();
+  let proto = '0';
   const handle = (cmdRaw: string): string => {
     const cmd = cmdRaw.trim().toUpperCase().replace(/\s/g, '');
     if (!cmd) return '';
+    if (clone) {
+      if (cmd.startsWith('ATSP')) { proto = cmd.slice(4) || '0'; return 'OK'; }
+      if (cmd === 'ATDPN') return proto === '0' ? '0' : proto;
+      if (/^[0-9A-F]+$/.test(cmd) && !cmd.startsWith('AT')) {
+        if (proto === '0' || proto !== '6') return 'SEARCHING...\rUNABLE TO CONNECT';
+        if (cmd.length % 2 === 1) return '?';
+      }
+    }
     if (cmd.startsWith('AT')) {
       if (cmd === 'ATZ' || cmd === 'ATWS') return '\r\rELM327 v2.1';
       if (cmd === 'ATI') return 'ELM327 v2.1';
@@ -232,11 +244,12 @@ export function createDemoTransport(vehicle: VehicleModelId): Transport {
     async write(data: string) {
       if (closed) throw new Error('closed');
       const cmd = data.replace(/\r/g, '');
-      const delay = cmd.startsWith('AT') ? 8 : 18 + Math.random() * 15;
+      const delay = clone && cmd === 'ATZ' ? 4600 : cmd.startsWith('AT') ? 8 : 18 + Math.random() * 15;
       setTimeout(() => {
         if (closed) return;
         const r = handle(cmd);
-        dataCbs.forEach((cb) => cb(r + '\r\r>'));
+        const echo = clone ? cmd + '\r' : '';
+        dataCbs.forEach((cb) => cb(echo + r + '\r\r>'));
       }, delay);
     },
     onData: (cb) => dataCbs.push(cb),

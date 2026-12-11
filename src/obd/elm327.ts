@@ -27,6 +27,15 @@ export class Elm327 {
   private currentHeader = '';
   private currentFilter = '';
   public closed = false;
+  /** a command timed out: its late answer may still arrive and must not be taken as the next one's */
+  private stale = false;
+  /** at least one command got a real answer (the adapter is alive) */
+  public answered = false;
+  /** the "responses expected" suffix (e.g. 010C1) — many clones answer '?' to it */
+  private fastOk = true;
+  private fastVerified = false;
+  /** last raw answer to 0100, for diagnosis */
+  public lastVehicleReply = '';
 
   constructor(public transport: Transport, private log: LogFn = () => {}) {
     transport.onData((chunk) => this.onChunk(chunk));
@@ -51,12 +60,19 @@ export class Elm327 {
 
   /** Send a raw command, resolves with the raw text (without the prompt). Commands are serialised. */
   send(cmd: string, timeout = 3000): Promise<string> {
-    const run = () =>
-      new Promise<string>((resolve, reject) => {
+    const run = async () => {
+      if (this.stale) {
+        // wait briefly for the previous command's late answer and throw it away
+        const t0 = Date.now();
+        while (Date.now() - t0 < 700 && !this.buf.includes('>')) await sleep(30);
+        this.stale = false;
+      }
+      return new Promise<string>((resolve, reject) => {
         if (this.closed) return reject(new Error('Disconnected'));
         this.buf = '';
         const timer = setTimeout(() => {
           this.pending = null;
+          this.stale = true;
           reject(new Error(`Timeout: ${cmd}`));
         }, timeout);
         this.pending = { resolve, reject, timer };
@@ -67,40 +83,62 @@ export class Elm327 {
           reject(e);
         });
       }).then((r) => {
-        const clean = r.replace(/\r+/g, '\n').replace(/\n+/g, '\n').trim();
+        // drop an echoed command line (echo can still be on before ATE0 takes effect)
+        let clean = r.replace(/\r+/g, '\n').replace(/\n+/g, '\n').trim();
+        const lines = clean.split('\n');
+        if (lines.length > 1 && lines[0].replace(/\s/g, '').toUpperCase() === cmd.replace(/\s/g, '').toUpperCase()) clean = lines.slice(1).join('\n').trim();
+        this.answered = true;
         this.log('rx', clean);
         return clean;
       });
+    };
     const p = this.queue.then(run, run);
     this.queue = p.catch(() => undefined);
     return p;
   }
 
   async init(preferredProtocol?: string): Promise<void> {
-    // Reset; some clones never answer ATZ properly over BLE, so tolerate a timeout.
-    try { await this.send('ATZ', 2500); } catch { /* ignore */ }
-    await sleep(300);
+    // clear any half-typed command, then reset (some clones take >2 s to answer ATZ, some never do over BLE)
+    try { await this.send('', 800); } catch { /* ignore */ }
+    try { await this.send('ATZ', 4000); } catch { /* ignore */ }
+    await sleep(400);
     for (const c of ['ATE0', 'ATE0']) { try { await this.send(c, 1500); } catch { /* ignore */ } }
-    try { this.version = (await this.send('ATI', 1500)).split('\n').pop() || 'ELM327'; } catch { this.version = 'ELM327'; }
-    const setup = ['ATL0', 'ATS0', 'ATH1', 'ATAT1', 'ATST64'];
+    try {
+      const i = await this.send('ATI', 1500);
+      this.version = i.split('\n').map((l) => l.trim()).filter((l) => /ELM|STN|OBD|v\d/i.test(l)).pop() || i.split('\n').pop() || 'ELM327';
+    } catch { this.version = 'ELM327'; }
+    if (!this.answered) throw new Error('The adapter is not answering commands — unplug it for 10 s, plug it back in and reconnect');
+    // ATAT1 + a generous ATST: fake v1.5 chips with ATAT2 / short timeouts miss slow Toyota answers
+    const setup = ['ATL0', 'ATS0', 'ATH1', 'ATAT1', 'ATST96'];
     for (const c of setup) { try { await this.send(c, 1500); } catch { /* ignore */ } }
-    await this.send(`ATSP${preferredProtocol && preferredProtocol !== '0' ? preferredProtocol : '0'}`, 1500).catch(() => {});
+    await this.send(`ATSP${preferredProtocol && /^[1-9A-C]$/i.test(preferredProtocol) ? preferredProtocol : '0'}`, 1500).catch(() => {});
     this.currentHeader = '';
     this.currentFilter = '';
   }
 
-  /** Triggers protocol search with 0100. Returns true if the vehicle answered. */
-  async connectVehicle(): Promise<boolean> {
+  private async try0100(timeout: number): Promise<boolean> {
     let r = '';
-    try { r = await this.send('0100', 15000); } catch { return false; }
-    if (!/41\s?00/i.test(r.replace(/\s/g, ''))) {
-      // retry once with automatic protocol
-      await this.send('ATSP0', 1500).catch(() => {});
-      try { r = await this.send('0100', 15000); } catch { return false; }
-      if (!/4100/i.test(r.replace(/\s/g, ''))) return false;
+    try { r = await this.send('0100', timeout); } catch { return false; }
+    if (/STOPPED|BUS BUSY/i.test(r)) { await sleep(300); try { r = await this.send('0100', timeout); } catch { return false; } }
+    this.lastVehicleReply = r.split('\n').filter((l) => l.trim() && !/^SEARCHING/i.test(l)).join(' ').slice(0, 60);
+    return /4100[0-9A-F]{8}/i.test(r.replace(/\s/g, ''));
+  }
+
+  /**
+   * Finds the protocol and checks the vehicle answers 0100.
+   * Many clone chips fail the automatic search although the protocol works when set directly,
+   * so after the automatic try the CAN protocols (Toyota = 6) are tried one by one.
+   * quick = only the cheap attempts (used while waiting for the ignition).
+   */
+  async connectVehicle(quick = false): Promise<boolean> {
+    if (await this.try0100(quick ? 8000 : 15000)) { await this.detectProtocol(); return true; }
+    const order = quick ? ['6', '0'] : ['6', '8', '7', '9', '0', '5', '4', '3', '1', '2'];
+    for (const p of order) {
+      if (this.closed) return false;
+      await this.send(`ATSP${p}`, 1500).catch(() => {});
+      if (await this.try0100(p === '0' ? 15000 : 6000)) { await this.detectProtocol(); return true; }
     }
-    await this.detectProtocol();
-    return true;
+    return false;
   }
 
   async detectProtocol() {
@@ -131,7 +169,11 @@ export class Elm327 {
     const filt = rx ?? '';
     if (filt !== this.currentFilter) {
       if (filt) await this.send(`ATCRA${filt}`, 1500);
-      else await this.send('ATCRA', 1500).catch(() => this.send('ATAR', 1500));
+      else {
+        // clones without "ATCRA" (no argument) answer '?': ATAR does the same
+        const r = await this.send('ATCRA', 1500).catch(() => '?');
+        if (r.includes('?')) await this.send('ATAR', 1500).catch(() => {});
+      }
       this.currentFilter = filt;
     }
   }
@@ -146,8 +188,19 @@ export class Elm327 {
    * @param expectedCount optional ELM "responses" hint for faster returns
    */
   async request(cmd: string, timeout = 4000, expectedCount?: number): Promise<{ ok: EcuResponse[]; negative: EcuResponse[]; raw: string; error?: string }> {
-    const full = expectedCount ? `${cmd}${expectedCount}` : cmd;
-    const raw = await this.send(full, timeout);
+    const useFast = !!expectedCount && this.fastOk;
+    let raw = await this.send(useFast ? `${cmd}${expectedCount}` : cmd, timeout);
+    if (useFast && !this.fastVerified) {
+      const lines = raw.split('\n').map((l) => l.trim());
+      const positive = raw.replace(/\s/g, '').toUpperCase().includes((parseInt(cmd.slice(0, 2), 16) + 0x40).toString(16).toUpperCase() + cmd.slice(2, 4).toUpperCase());
+      if (positive) this.fastVerified = true;
+      else if (lines.includes('?') || /NO DATA/i.test(raw)) {
+        // retry without the suffix: if that works, this chip doesn't understand it
+        const plain = await this.send(cmd, timeout);
+        if (!/NO DATA|\?/.test(plain)) { this.fastOk = false; this.log('info', 'Adapter does not support the response-count shortcut — using plain requests'); }
+        raw = plain;
+      }
+    }
     const svc = parseInt(cmd.slice(0, 2), 16);
     const err = ERRORS.find((e) => raw.toUpperCase().split('\n').some((l) => l.trim() === e || (e.length > 3 && l.includes(e))));
     const frames = this.isCan ? parseCan(raw, this.headerLen) : parseLegacy(raw);
